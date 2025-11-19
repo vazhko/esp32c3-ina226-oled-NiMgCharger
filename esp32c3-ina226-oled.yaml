@@ -1,0 +1,298 @@
+esphome:
+  name: esp32c3-ina226-oled
+
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: esp32c3
+  framework:
+    type: arduino
+
+wifi:
+  ssid: "YOUR_SSID"
+  password: "YOUR_PASSWORD"
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: "N3dyzw2YNGy3xNZrblYQnez3cvrL6vl4m8gemtYpBVc="
+
+ota:
+  platform: esphome
+  password: "YOUR_OTA_PASSWORD"
+
+# I2C шина для OLED та INA226
+i2c:
+  sda: GPIO5
+  scl: GPIO6
+  scan: true
+  frequency: 100kHz
+  id: bus_a
+
+# OLED дисплей
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 72x40" 
+    address: 0x3C
+    i2c_id: bus_a
+    lambda: |-
+      it.printf(0, 0, id(font2), "U: %.1fV", id(ina226_voltage).state);
+      const float i_display = id(current_filter_ready) ? id(current_filtered) : id(ina226_current).state;
+      if (!isnan(i_display)) {
+        it.printf(0, 16, id(font2), "I: %.2fA", i_display);
+      } else {
+        it.printf(0, 16, id(font2), "I: ---");
+      }
+      const char *state_text = "WAIT";
+      switch (id(charge_state)) {
+        case 1: state_text = "CHARGING"; break;
+        case 2: state_text = "DONE"; break;
+        case 3: state_text = "FAULT"; break;
+      }
+      it.printf(0, 32, id(font1), "State: %s", state_text);
+
+# INA226 sensor for voltage (U) and current (I)
+sensor:
+  - platform: ina226
+    i2c_id: bus_a
+    address: 0x40
+    shunt_resistance: 0.0333 ohm   # паралельні R100//R050 ≈ 0.033 Ω
+    bus_voltage:
+      name: "Voltage U"
+      id: ina226_voltage
+    shunt_voltage:
+      name: "Shunt Voltage"
+    current:
+      name: "Current I"
+      id: ina226_current
+    power:
+      name: "Power"
+      id: ina226_power
+    update_interval: 200ms  # частіше оновлення для стабільнішого регулятора
+    
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO1
+      mode:
+        input: true
+        pullup: false
+        pulldown: false
+    name: "Power Detect"
+    id: power_detect
+
+font:
+  - file: "fonts/digital-7 (mono).ttf"
+    id: font1
+    size: 10
+  - file: "fonts/digital-7 (mono).ttf"
+    id: font2
+    size: 14
+
+
+output:
+  - platform: gpio
+    pin:
+      number: GPIO7
+      inverted: true
+    id: onboard_led
+  - platform: ledc
+    pin: GPIO0
+    id: gate_pwm_output
+    frequency: 20000 Hz   # ШІМ для керування драйвером P-MOSFET (активний рівень 1)
+
+
+switch:
+  - platform: output
+    name: "Onboard LED"
+    output: onboard_led
+    id: onboard_led_switch
+
+globals:
+  - id: integrator
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+  - id: t_start_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: charge_state
+    type: uint8_t
+    restore_value: no
+    initial_value: '0'   # 0=WAIT_SENSOR,1=CHARGING,2=DONE,3=FAULT
+  - id: current_filtered
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+  - id: current_filter_ready
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: duty_prev
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+
+interval:
+  # Моргання для індикації роботи вузла
+  - interval: 500ms
+    then:
+      - switch.toggle: onboard_led_switch
+
+  # Основний контур керування зарядом: PI регулятор по струму + захисти по напрузі/часу.
+  # P-канальний ключ вмикається рівнем "1", тож duty зростає -> зростає струм.
+  - interval: 10ms
+    then:
+      - lambda: |-
+          // Налаштування під NiMH 8s. За потреби скорегуйте I_SET/V_CUTOFF/T_MAX.
+          constexpr float I_SET     = 1.0f;                           // Цільовий струм 1 А
+          constexpr float V_CUTOFF  = 15.0f;                          // Максимальна напруга пачки
+          constexpr uint32_t T_MAX  = 25UL * 60UL * 1000UL;           // Тайм-аут 25 хв як жорсткий ліміт без термодатчика
+          constexpr float KP        = 60.0f;                          // Пропорційний коефіцієнт (плавний)
+          constexpr float KI        = 15.0f;                          // Інтегральний коеф. (плавний)
+          constexpr float DT        = 0.01f;                          // Крок регулятора (10 мс)
+          constexpr float MAX_DUTY  = 0.006f;                         // Межі ШІМ 0..1
+          constexpr float MIN_DUTY  = 0.0f;
+          constexpr float I_FILTER_ALPHA = 0.15f;                     // EMA для поточного струму
+          constexpr float INTEGRATOR_LIMIT = 1023.0f / KI;            // межа інтегратора (в duty-бітах)
+          constexpr float DUTY_MAX_STEP = 0.0025f;                    // максимум росту/падіння duty за 10 мс (soft-start)
+          constexpr bool FORCE_DUTY = false;
+          constexpr float FORCE_DUTY_LEVEL = 0.0f;
+
+          enum ChargeState : uint8_t {
+            STATE_WAIT_SENSOR = 0,
+            STATE_CHARGING    = 1,
+            STATE_DONE        = 2,
+            STATE_FAULT       = 3
+          };
+
+          const float v = id(ina226_voltage).state;
+          const float raw_i = id(ina226_current).state;
+          const bool sensors_ready = !isnan(v) && !isnan(raw_i);
+
+          auto set_state = [&](uint8_t target) {
+            if (id(charge_state) == target) {
+              return;
+            }
+            id(charge_state) = target;
+            const char *label = "WAIT";
+            switch (target) {
+              case STATE_WAIT_SENSOR: label = "WAIT"; break;
+              case STATE_CHARGING:    label = "CHG"; break;
+              case STATE_DONE:        label = "DONE"; break;
+              case STATE_FAULT:       label = "FAULT"; break;
+            }
+            ESP_LOGI("charge", "state -> %s", label);
+            if (target != STATE_CHARGING) {
+              id(gate_pwm_output).set_level(0.0f);
+              id(duty_prev) = 0.0f;
+            }
+          };
+
+          // Очікуємо появи валідних показів від INA226
+          if (id(charge_state) == STATE_WAIT_SENSOR) {
+            id(gate_pwm_output).set_level(0.0f);
+            id(duty_prev) = 0.0f;
+            id(integrator) = 0.0f;
+            id(t_start_ms) = 0;
+            id(current_filter_ready) = false;
+            id(current_filtered) = 0.0f;
+            if (!sensors_ready) {
+              return;
+            }
+            id(current_filtered) = raw_i;
+            id(current_filter_ready) = true;
+            id(t_start_ms) = millis();
+            set_state(STATE_CHARGING);
+          }
+
+          if (id(charge_state) == STATE_CHARGING) {
+            if (id(integrator) > INTEGRATOR_LIMIT) {
+              id(integrator) = INTEGRATOR_LIMIT;
+            } else if (id(integrator) < -INTEGRATOR_LIMIT) {
+              id(integrator) = -INTEGRATOR_LIMIT;
+            }
+            if (!sensors_ready) {
+              set_state(STATE_FAULT);
+              ESP_LOGE("charge", "STOP: сенсор INA226 не готовий");
+              return;
+            }
+
+            if (!id(current_filter_ready)) {
+              id(current_filtered) = raw_i;
+              id(current_filter_ready) = true;
+            } else {
+              id(current_filtered) += I_FILTER_ALPHA * (raw_i - id(current_filtered));
+            }
+            const float i = id(current_filtered);
+
+            // Захист: перенапруга або перевищення часу заряджання
+            const uint32_t elapsed = millis() - id(t_start_ms);
+            if (v >= V_CUTOFF || elapsed > T_MAX) {
+              id(integrator) = 0.0f;
+              set_state(STATE_DONE);
+              ESP_LOGW("charge", "STOP: protection triggered (V=%.3f V, t=%lus)", v, elapsed / 1000);
+              return;
+            }
+
+            if (FORCE_DUTY) {
+              id(duty_prev) = FORCE_DUTY_LEVEL;
+              id(gate_pwm_output).set_level(FORCE_DUTY_LEVEL);
+              return;
+            }
+
+            // PI-регулятор по струму: управляємо duty так, щоб тримати I_SET.
+            const float error = I_SET - i;
+            const float prev_integrator = id(integrator);
+            id(integrator) += error * DT;
+            if (id(integrator) > INTEGRATOR_LIMIT) {
+              id(integrator) = INTEGRATOR_LIMIT;
+            } else if (id(integrator) < -INTEGRATOR_LIMIT) {
+              id(integrator) = -INTEGRATOR_LIMIT;
+            }
+            float control = KP * error + KI * id(integrator); // одиниці виміру: умовні "кроки duty_bits"
+
+            // Перенормовуємо у 0..1 відповідно до 10-бітної розрядності (1023)
+            float duty = control / 1023.0f;
+            if (duty > MAX_DUTY) duty = MAX_DUTY;
+            if (duty < MIN_DUTY) duty = MIN_DUTY;
+
+            float limited_duty = duty;
+            const float delta = duty - id(duty_prev);
+            if (delta > DUTY_MAX_STEP) {
+              limited_duty = id(duty_prev) + DUTY_MAX_STEP;
+            } else if (delta < -DUTY_MAX_STEP) {
+              limited_duty = id(duty_prev) - DUTY_MAX_STEP;
+            }
+            if (limited_duty > MAX_DUTY) limited_duty = MAX_DUTY;
+            if (limited_duty < MIN_DUTY) limited_duty = MIN_DUTY;
+            id(duty_prev) = limited_duty;
+            id(gate_pwm_output).set_level(limited_duty);
+
+            // Anti-windup: якщо duty насичене, зупиняємо накопичення інтегратора
+            if (limited_duty == MAX_DUTY && error > 0.0f) {
+              id(integrator) = prev_integrator;
+            } else if (limited_duty == MIN_DUTY && error < 0.0f) {
+              id(integrator) = prev_integrator;
+            }
+
+            // Раз на ~1 с лог для налагодження
+            static uint32_t t_log = 0;
+            if (millis() - t_log > 1000) {
+              ESP_LOGI("charge", "V=%.3f V I=%.3f A duty=%.3f", v, i, limited_duty);
+              t_log = millis();
+            }
+            return;
+          }
+
+          if (id(charge_state) == STATE_DONE || id(charge_state) == STATE_FAULT) {
+            id(gate_pwm_output).set_level(0.0f);
+            return;
+          }
+
+          // Якщо стан невідомий — повертаємося до очікування.
+          set_state(STATE_WAIT_SENSOR);
